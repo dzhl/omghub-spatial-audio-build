@@ -1,0 +1,6 @@
+upstream/
+work/
+dist/
+target/
+*.tar.gz
+*.zip

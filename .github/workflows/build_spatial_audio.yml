@@ -1,0 +1,235 @@
+name: Build Spatial Audio (Omniphony + Harletty Bridges)
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      backup_archive_url:
+        description: '可选：上游不可用时指定 Release 源码归档 URL 进行灾备离线构建'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  meta:
+    name: Resolve versions
+    runs-on: ubuntu-22.04
+    outputs:
+      omniphony_tag: ${{ steps.v.outputs.omniphony_tag }}
+      harletty_tag: ${{ steps.v.outputs.harletty_tag }}
+      opus_version: ${{ steps.v.outputs.opus_version }}
+      opus_url: ${{ steps.v.outputs.opus_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        run: |
+          source versions.env
+          echo "omniphony_tag=$OMNIPHONY_TAG" >> "$GITHUB_OUTPUT"
+          echo "harletty_tag=$HARLETTY_TAG" >> "$GITHUB_OUTPUT"
+          echo "opus_version=$OPUS_VERSION" >> "$GITHUB_OUTPUT"
+          echo "opus_url=$OPUS_URL" >> "$GITHUB_OUTPUT"
+
+  backup-sources:
+    name: Archive upstream sources (anti-deletion backup)
+    needs: meta
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Snapshot all 8 upstream & transitive personal repos
+        run: |
+          set -euo pipefail
+          source versions.env
+          mkdir -p backup_stage
+          git clone --depth 1 --branch "$OMNIPHONY_TAG" "$OMNIPHONY_REPO" backup_stage/Omniphony
+          git clone --depth 1 --branch "$HARLETTY_TAG" "$HARLETTY_REPO" backup_stage/harletty-bridge
+          git clone --depth 1 "$MPV_OMNIPHONY_REPO" backup_stage/mpv-omniphony
+          git clone --depth 1 --branch "$MPV_FORK_TAG" "$MPV_FORK_REPO" backup_stage/mpv-orender
+          git clone --depth 1 "$DEP_TRUEHDD_REPO" backup_stage/truehdd
+          git clone --depth 1 "$DEP_OAMD_REPO" backup_stage/oamd
+          git clone --depth 1 "$DEP_IAMF_RS_REPO" backup_stage/iamf-rs
+          git clone --depth 1 "$DEP_CPAL_REPO" backup_stage/cpal
+          git clone --depth 1 --recursive "$DEP_SOFAR_REPO" backup_stage/sofar
+          cp versions.env backup_stage/
+          # 剔除 .git 目录减小归档体积，保留完整可编译源码树
+          find backup_stage -name ".git" -type d -prune -exec rm -rf {} +
+          mkdir -p dist
+          ARCHIVE="dist/spatial-audio-sources-${OMNIPHONY_TAG}-${HARLETTY_TAG}.tar.gz"
+          tar -czf "$ARCHIVE" -C backup_stage .
+          sha256sum "$ARCHIVE" | tee "${ARCHIVE}.sha256"
+          ls -lh dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sources-backup
+          path: dist/*
+
+  build-windows-x64:
+    name: Build Windows x64 (orender + 3 bridges)
+    needs: meta
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Checkout Omniphony & harletty-bridge
+        shell: bash
+        run: |
+          set -euo pipefail
+          source versions.env
+          git clone --depth 1 --branch "$OMNIPHONY_TAG" "$OMNIPHONY_REPO" Omniphony
+          git clone --depth 1 --branch "$HARLETTY_TAG" "$HARLETTY_REPO" harletty-bridge
+          # 让 harletty-bridge 解析同级 Omniphony 路径依赖
+          OMNI_COMMIT=$(git -C Omniphony rev-parse HEAD)
+          echo "HARLETTY_OMNIPHONY_COMMIT=$OMNI_COMMIT" >> "$GITHUB_ENV"
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build orender.dll (Windows x64)
+        working-directory: Omniphony/omniphony-renderer
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --locked -p orender_ffi
+
+      - name: Build static libopus & 3 harletty bridges (Windows x64)
+        working-directory: harletty-bridge
+        shell: bash
+        run: |
+          set -euo pipefail
+          scripts/build-static-opus.sh
+          RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --locked \
+            -p harletty-dolby-bridge \
+            -p harletty-dts-bridge \
+            -p harletty-iamf-bridge
+
+      - name: Package Windows x64 artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist/win-x64/include dist/win-x64/licenses
+          cp Omniphony/omniphony-renderer/target/release/orender.dll dist/win-x64/
+          cp Omniphony/omniphony-renderer/orender_ffi/include/orender.h dist/win-x64/include/
+          cp harletty-bridge/target/release/harletty_dolby_bridge.dll dist/win-x64/
+          cp harletty-bridge/target/release/harletty_dts_bridge.dll dist/win-x64/
+          cp harletty-bridge/target/release/harletty_iamf_bridge.dll dist/win-x64/
+          cp Omniphony/LICENSE* dist/win-x64/licenses/ 2>/dev/null || true
+          cp harletty-bridge/LICENSE* dist/win-x64/licenses/ 2>/dev/null || true
+          (cd dist/win-x64 && 7z a -tzip "../omghub-spatial-audio-windows-x64.zip" .)
+          sha256sum dist/omghub-spatial-audio-windows-x64.zip | tee dist/omghub-spatial-audio-windows-x64.zip.sha256
+          ls -lh dist/win-x64/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64
+          path: |
+            dist/omghub-spatial-audio-windows-x64.zip
+            dist/omghub-spatial-audio-windows-x64.zip.sha256
+
+  build-android-arm64:
+    name: Build Android arm64-v8a (liborender + 3 bridges)
+    needs: meta
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build tools & Android NDK r27c
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build pkg-config autoconf automake libtool clang
+          NDK_VER=r27c
+          curl -fsSL "https://dl.android.com/android/repository/android-ndk-${NDK_VER}-linux.zip" -o /tmp/ndk.zip
+          unzip -q /tmp/ndk.zip -d /tmp/ndk
+          echo "ANDROID_NDK_HOME=/tmp/ndk/android-ndk-${NDK_VER}" >> "$GITHUB_ENV"
+
+      - name: Checkout Omniphony & harletty-bridge
+        run: |
+          set -euo pipefail
+          source versions.env
+          git clone --depth 1 --branch "$OMNIPHONY_TAG" "$OMNIPHONY_REPO" Omniphony
+          git clone --depth 1 --branch "$HARLETTY_TAG" "$HARLETTY_REPO" harletty-bridge
+          OMNI_COMMIT=$(git -C Omniphony rev-parse HEAD)
+          echo "HARLETTY_OMNIPHONY_COMMIT=$OMNI_COMMIT" >> "$GITHUB_ENV"
+
+      - name: Install Rust stable + aarch64-linux-android target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Cross-compile static libopus for Android arm64-v8a
+        run: |
+          set -euo pipefail
+          source versions.env
+          TOOLCHAIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64"
+          curl -fsSL "$OPUS_URL" -o /tmp/opus.tar.gz
+          tar -xf /tmp/opus.tar.gz -C /tmp
+          cmake -S "/tmp/opus-${OPUS_VERSION}" -B /tmp/opus-build -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-24 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DOPUS_BUILD_PROGRAMS=OFF \
+            -DOPUS_BUILD_TESTING=OFF \
+            -DCMAKE_INSTALL_PREFIX="$PWD/opus-android-arm64"
+          cmake --build /tmp/opus-build --target install
+          echo "OPUS_LIB_DIR=$PWD/opus-android-arm64/lib" >> "$GITHUB_ENV"
+          echo "OPUS_STATIC=1" >> "$GITHUB_ENV"
+
+      - name: Build liborender.so & 3 harletty bridges (Android arm64-v8a)
+        run: |
+          set -euo pipefail
+          TOOLCHAIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CC_aarch64_linux_android="$TOOLCHAIN/aarch64-linux-android24-clang"
+          export CXX_aarch64_linux_android="$TOOLCHAIN/aarch64-linux-android24-clang++"
+          export AR_aarch64_linux_android="$TOOLCHAIN/llvm-ar"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$TOOLCHAIN/aarch64-linux-android24-clang"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_AR="$TOOLCHAIN/llvm-ar"
+          # orender_ffi 默认仅启用纯 Rust sofa HRTF（零系统音频驱动依赖）
+          (cd Omniphony/omniphony-renderer && cargo build --release --locked --target aarch64-linux-android -p orender_ffi)
+          (cd harletty-bridge && cargo build --release --locked --target aarch64-linux-android \
+            -p harletty-dolby-bridge \
+            -p harletty-dts-bridge \
+            -p harletty-iamf-bridge)
+
+      - name: Package Android arm64-v8a artifacts
+        run: |
+          set -euo pipefail
+          mkdir -p dist/android-arm64/lib/arm64-v8a dist/android-arm64/include
+          cp Omniphony/omniphony-renderer/target/aarch64-linux-android/release/liborender.so dist/android-arm64/lib/arm64-v8a/
+          cp Omniphony/omniphony-renderer/orender_ffi/include/orender.h dist/android-arm64/include/
+          cp harletty-bridge/target/aarch64-linux-android/release/libharletty_dolby_bridge.so dist/android-arm64/lib/arm64-v8a/
+          cp harletty-bridge/target/aarch64-linux-android/release/libharletty_dts_bridge.so dist/android-arm64/lib/arm64-v8a/
+          cp harletty-bridge/target/aarch64-linux-android/release/libharletty_iamf_bridge.so dist/android-arm64/lib/arm64-v8a/
+          (cd dist/android-arm64 && zip -r "../omghub-spatial-audio-android-arm64.zip" .)
+          sha256sum dist/omghub-spatial-audio-android-arm64.zip | tee dist/omghub-spatial-audio-android-arm64.zip.sha256
+          ls -lh dist/android-arm64/lib/arm64-v8a/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-arm64
+          path: |
+            dist/omghub-spatial-audio-android-arm64.zip
+            dist/omghub-spatial-audio-android-arm64.zip.sha256
+
+  release:
+    name: Publish Spatial Audio Release
+    needs: [meta, backup-sources, build-windows-x64, build-android-arm64]
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: spatial-audio-${{ needs.meta.outputs.omniphony_tag }}-${{ needs.meta.outputs.harletty_tag }}-r${{ github.run_number }}
+          name: Spatial Audio (${{ needs.meta.outputs.omniphony_tag }} + ${{ needs.meta.outputs.harletty_tag }} r${{ github.run_number }})
+          body: |
+            Built from upstream `Omniphony ${{ needs.meta.outputs.omniphony_tag }}` + `harletty-bridge ${{ needs.meta.outputs.harletty_tag }}` (GPL-3.0-or-later).
+            Includes full upstream + transitive personal git source snapshot (`spatial-audio-sources-*.tar.gz`) for anti-deletion backup.
+          files: dist/*
+          draft: false
+          prerelease: false
