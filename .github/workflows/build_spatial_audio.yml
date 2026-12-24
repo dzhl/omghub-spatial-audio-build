@@ -192,6 +192,11 @@ jobs:
       - name: Build liborender.so & 3 harletty bridges (Android arm64-v8a)
         run: |
           set -euo pipefail
+          # 兼容 Omniphony v0.8.0：Android Bionic libc 不含 AT_EACCESS（上游 main 已改为 0）
+          RESOLVE_RS="Omniphony/omniphony-renderer/orender_engine/src/head_tracker/resolve.rs"
+          if grep -q "libc::AT_EACCESS" "$RESOLVE_RS" && ! grep -q 'target_os = "android"' "$RESOLVE_RS"; then
+            sed -i 's/libc::AT_EACCESS/0/g' "$RESOLVE_RS"
+          fi
           TOOLCHAIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
           export CC_aarch64_linux_android="$TOOLCHAIN/aarch64-linux-android24-clang"
           export CXX_aarch64_linux_android="$TOOLCHAIN/aarch64-linux-android24-clang++"
