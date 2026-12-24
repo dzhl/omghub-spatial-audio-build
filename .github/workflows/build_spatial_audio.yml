@@ -133,6 +133,86 @@ jobs:
             dist/omghub-spatial-audio-windows-x64.zip
             dist/omghub-spatial-audio-windows-x64.zip.sha256
 
+  build-windows-arm64:
+    name: Build Windows arm64 (orender + 3 bridges)
+    needs: meta
+    runs-on: windows-11-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Checkout Omniphony & harletty-bridge
+        shell: bash
+        run: |
+          set -euo pipefail
+          source versions.env
+          git clone --depth 1 --branch "$OMNIPHONY_TAG" "$OMNIPHONY_REPO" Omniphony
+          git clone --depth 1 --branch "$HARLETTY_TAG" "$HARLETTY_REPO" harletty-bridge
+          OMNI_COMMIT=$(git -C Omniphony rev-parse HEAD)
+          echo "HARLETTY_OMNIPHONY_COMMIT=$OMNI_COMMIT" >> "$GITHUB_ENV"
+
+      - name: Install Rust stable (aarch64-pc-windows-msvc)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-pc-windows-msvc
+
+      - name: Build orender.dll (Windows arm64)
+        working-directory: Omniphony/omniphony-renderer
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --target aarch64-pc-windows-msvc -p orender_ffi
+
+      - name: Build static libopus (Windows arm64)
+        shell: bash
+        run: |
+          set -euo pipefail
+          source versions.env
+          curl -fsSL "$OPUS_URL" -o opus.tar.gz
+          tar -xf opus.tar.gz
+          cmake -S "opus-${OPUS_VERSION}" -B opus-build-arm64 -A ARM64 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DOPUS_BUILD_PROGRAMS=OFF \
+            -DOPUS_BUILD_TESTING=OFF \
+            -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded \
+            -DCMAKE_INSTALL_PREFIX="$PWD/opus-win-arm64"
+          cmake --build opus-build-arm64 --config Release --target INSTALL
+          OPUS_WIN_DIR=$(cygpath -w "$PWD/opus-win-arm64/lib")
+          echo "OPUS_LIB_DIR=$OPUS_WIN_DIR" >> "$GITHUB_ENV"
+          echo "OPUS_STATIC=1" >> "$GITHUB_ENV"
+
+      - name: Build 3 harletty bridges (Windows arm64)
+        working-directory: harletty-bridge
+        shell: bash
+        run: |
+          set -euo pipefail
+          RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --locked --target aarch64-pc-windows-msvc \
+            -p harletty-dolby-bridge \
+            -p harletty-dts-bridge \
+            -p harletty-iamf-bridge
+
+      - name: Package Windows arm64 artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist/win-arm64/include dist/win-arm64/licenses
+          cp Omniphony/omniphony-renderer/target/aarch64-pc-windows-msvc/release/orender.dll dist/win-arm64/
+          cp Omniphony/omniphony-renderer/orender_ffi/include/orender.h dist/win-arm64/include/
+          cp harletty-bridge/target/aarch64-pc-windows-msvc/release/harletty_dolby_bridge.dll dist/win-arm64/
+          cp harletty-bridge/target/aarch64-pc-windows-msvc/release/harletty_dts_bridge.dll dist/win-arm64/
+          cp harletty-bridge/target/aarch64-pc-windows-msvc/release/harletty_iamf_bridge.dll dist/win-arm64/
+          cp Omniphony/LICENSE* dist/win-arm64/licenses/ 2>/dev/null || true
+          cp harletty-bridge/LICENSE* dist/win-arm64/licenses/ 2>/dev/null || true
+          (cd dist/win-arm64 && 7z a -tzip "../omghub-spatial-audio-windows-arm64.zip" .)
+          sha256sum dist/omghub-spatial-audio-windows-arm64.zip | tee dist/omghub-spatial-audio-windows-arm64.zip.sha256
+          ls -lh dist/win-arm64/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-arm64
+          path: |
+            dist/omghub-spatial-audio-windows-arm64.zip
+            dist/omghub-spatial-audio-windows-arm64.zip.sha256
+
   build-android-arm64:
     name: Build Android arm64-v8a (liborender + 3 bridges)
     needs: meta
@@ -230,6 +310,100 @@ jobs:
             dist/omghub-spatial-audio-android-arm64.zip
             dist/omghub-spatial-audio-android-arm64.zip.sha256
 
+  build-android-armv7:
+    name: Build Android armeabi-v7a (liborender + 3 bridges)
+    needs: meta
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build tools & resolve Android NDK
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build pkg-config autoconf automake libtool clang
+          if [ -n "${ANDROID_NDK_HOME:-}" ] && [ -d "${ANDROID_NDK_HOME}" ]; then
+            echo "Using preinstalled ANDROID_NDK_HOME=$ANDROID_NDK_HOME"
+          elif [ -n "${ANDROID_NDK_LATEST_HOME:-}" ] && [ -d "${ANDROID_NDK_LATEST_HOME}" ]; then
+            echo "ANDROID_NDK_HOME=$ANDROID_NDK_LATEST_HOME" >> "$GITHUB_ENV"
+          else
+            NDK_VER=r27c
+            curl -fsSL "https://dl.google.com/android/repository/android-ndk-${NDK_VER}-linux.zip" -o /tmp/ndk.zip
+            unzip -q /tmp/ndk.zip -d /tmp/ndk
+            echo "ANDROID_NDK_HOME=/tmp/ndk/android-ndk-${NDK_VER}" >> "$GITHUB_ENV"
+          fi
+
+      - name: Checkout Omniphony & harletty-bridge
+        run: |
+          set -euo pipefail
+          source versions.env
+          git clone --depth 1 --branch "$OMNIPHONY_TAG" "$OMNIPHONY_REPO" Omniphony
+          git clone --depth 1 --branch "$HARLETTY_TAG" "$HARLETTY_REPO" harletty-bridge
+          OMNI_COMMIT=$(git -C Omniphony rev-parse HEAD)
+          echo "HARLETTY_OMNIPHONY_COMMIT=$OMNI_COMMIT" >> "$GITHUB_ENV"
+
+      - name: Install Rust stable + armv7-linux-androideabi target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: armv7-linux-androideabi
+
+      - name: Cross-compile static libopus for Android armeabi-v7a
+        run: |
+          set -euo pipefail
+          source versions.env
+          curl -fsSL "$OPUS_URL" -o /tmp/opus.tar.gz
+          tar -xf /tmp/opus.tar.gz -C /tmp
+          cmake -S "/tmp/opus-${OPUS_VERSION}" -B /tmp/opus-build-armv7 -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=armeabi-v7a \
+            -DANDROID_PLATFORM=android-24 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DOPUS_BUILD_PROGRAMS=OFF \
+            -DOPUS_BUILD_TESTING=OFF \
+            -DCMAKE_INSTALL_PREFIX="$PWD/opus-android-armv7"
+          cmake --build /tmp/opus-build-armv7 --target install
+          echo "OPUS_LIB_DIR=$PWD/opus-android-armv7/lib" >> "$GITHUB_ENV"
+          echo "OPUS_STATIC=1" >> "$GITHUB_ENV"
+
+      - name: Build liborender.so & 3 harletty bridges (Android armeabi-v7a)
+        run: |
+          set -euo pipefail
+          RESOLVE_RS="Omniphony/omniphony-renderer/orender_engine/src/head_tracker/resolve.rs"
+          if grep -q "libc::AT_EACCESS" "$RESOLVE_RS"; then
+            sed -i 's/libc::AT_EACCESS/0/g' "$RESOLVE_RS"
+          fi
+          TOOLCHAIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CC_armv7_linux_androideabi="$TOOLCHAIN/armv7a-linux-androideabi24-clang"
+          export CXX_armv7_linux_androideabi="$TOOLCHAIN/armv7a-linux-androideabi24-clang++"
+          export AR_armv7_linux_androideabi="$TOOLCHAIN/llvm-ar"
+          export CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER="$TOOLCHAIN/armv7a-linux-androideabi24-clang"
+          export CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_AR="$TOOLCHAIN/llvm-ar"
+          (cd Omniphony/omniphony-renderer && cargo build --release --locked --target armv7-linux-androideabi -p orender_ffi)
+          (cd harletty-bridge && cargo build --release --locked --target armv7-linux-androideabi \
+            -p harletty-dolby-bridge \
+            -p harletty-dts-bridge \
+            -p harletty-iamf-bridge)
+
+      - name: Package Android armeabi-v7a artifacts
+        run: |
+          set -euo pipefail
+          mkdir -p dist/android-armv7/lib/armeabi-v7a dist/android-armv7/include
+          cp Omniphony/omniphony-renderer/target/armv7-linux-androideabi/release/liborender.so dist/android-armv7/lib/armeabi-v7a/
+          cp Omniphony/omniphony-renderer/orender_ffi/include/orender.h dist/android-armv7/include/
+          cp harletty-bridge/target/armv7-linux-androideabi/release/libharletty_dolby_bridge.so dist/android-armv7/lib/armeabi-v7a/
+          cp harletty-bridge/target/armv7-linux-androideabi/release/libharletty_dts_bridge.so dist/android-armv7/lib/armeabi-v7a/
+          cp harletty-bridge/target/armv7-linux-androideabi/release/libharletty_iamf_bridge.so dist/android-armv7/lib/armeabi-v7a/
+          (cd dist/android-armv7 && zip -r "../omghub-spatial-audio-android-armv7.zip" .)
+          sha256sum dist/omghub-spatial-audio-android-armv7.zip | tee dist/omghub-spatial-audio-android-armv7.zip.sha256
+          ls -lh dist/android-armv7/lib/armeabi-v7a/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-armv7
+          path: |
+            dist/omghub-spatial-audio-android-armv7.zip
+            dist/omghub-spatial-audio-android-armv7.zip.sha256
+
   build-apple-xcframeworks:
     name: Build macOS & iOS XCFrameworks (Orender + 3 bridges)
     needs: meta
@@ -266,7 +440,7 @@ jobs:
 
   release:
     name: Publish Spatial Audio Release
-    needs: [meta, backup-sources, build-windows-x64, build-android-arm64, build-apple-xcframeworks]
+    needs: [meta, backup-sources, build-windows-x64, build-windows-arm64, build-android-arm64, build-android-armv7, build-apple-xcframeworks]
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/download-artifact@v4
