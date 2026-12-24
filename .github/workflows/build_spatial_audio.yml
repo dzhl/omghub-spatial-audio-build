@@ -230,9 +230,43 @@ jobs:
             dist/omghub-spatial-audio-android-arm64.zip
             dist/omghub-spatial-audio-android-arm64.zip.sha256
 
+  build-apple-xcframeworks:
+    name: Build macOS & iOS XCFrameworks (Orender + 3 bridges)
+    needs: meta
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+      - name: Checkout Omniphony & harletty-bridge
+        run: |
+          set -euo pipefail
+          source versions.env
+          git clone --depth 1 --branch "$OMNIPHONY_TAG" "$OMNIPHONY_REPO" Omniphony
+          git clone --depth 1 --branch "$HARLETTY_TAG" "$HARLETTY_REPO" harletty-bridge
+          OMNI_COMMIT=$(git -C Omniphony rev-parse HEAD)
+          echo "HARLETTY_OMNIPHONY_COMMIT=$OMNI_COMMIT" >> "$GITHUB_ENV"
+          echo "OPUS_VERSION=$OPUS_VERSION" >> "$GITHUB_ENV"
+          echo "OPUS_URL=$OPUS_URL" >> "$GITHUB_ENV"
+
+      - name: Install Rust stable + Apple targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin,aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios
+
+      - name: Build Apple XCFrameworks (macOS + iOS + Simulator)
+        run: |
+          set -euo pipefail
+          python3 -u scripts/build_apple_xcframeworks.py
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apple-xcframeworks
+          path: |
+            dist/omghub-spatial-audio-apple-xcframeworks.zip
+            dist/omghub-spatial-audio-apple-xcframeworks.zip.sha256
+
   release:
     name: Publish Spatial Audio Release
-    needs: [meta, backup-sources, build-windows-x64, build-android-arm64]
+    needs: [meta, backup-sources, build-windows-x64, build-android-arm64, build-apple-xcframeworks]
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/download-artifact@v4
