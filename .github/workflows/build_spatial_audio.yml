@@ -93,12 +93,18 @@ jobs:
           set -euo pipefail
           cargo build --release --locked -p orender_ffi
 
-      - name: Build static libopus & 3 harletty bridges (Windows x64)
+      - name: Build static libopus (Windows x64)
         working-directory: harletty-bridge
         shell: bash
         run: |
           set -euo pipefail
           scripts/build-static-opus.sh
+
+      - name: Build 3 harletty bridges (Windows x64)
+        working-directory: harletty-bridge
+        shell: bash
+        run: |
+          set -euo pipefail
           RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --locked \
             -p harletty-dolby-bridge \
             -p harletty-dts-bridge \
@@ -133,15 +139,21 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
-      - name: Install build tools & Android NDK r27c
+      - name: Install build tools & resolve Android NDK
         run: |
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y cmake ninja-build pkg-config autoconf automake libtool clang
-          NDK_VER=r27c
-          curl -fsSL "https://dl.android.com/android/repository/android-ndk-${NDK_VER}-linux.zip" -o /tmp/ndk.zip
-          unzip -q /tmp/ndk.zip -d /tmp/ndk
-          echo "ANDROID_NDK_HOME=/tmp/ndk/android-ndk-${NDK_VER}" >> "$GITHUB_ENV"
+          if [ -n "${ANDROID_NDK_HOME:-}" ] && [ -d "${ANDROID_NDK_HOME}" ]; then
+            echo "Using preinstalled ANDROID_NDK_HOME=$ANDROID_NDK_HOME"
+          elif [ -n "${ANDROID_NDK_LATEST_HOME:-}" ] && [ -d "${ANDROID_NDK_LATEST_HOME}" ]; then
+            echo "ANDROID_NDK_HOME=$ANDROID_NDK_LATEST_HOME" >> "$GITHUB_ENV"
+          else
+            NDK_VER=r27c
+            curl -fsSL "https://dl.google.com/android/repository/android-ndk-${NDK_VER}-linux.zip" -o /tmp/ndk.zip
+            unzip -q /tmp/ndk.zip -d /tmp/ndk
+            echo "ANDROID_NDK_HOME=/tmp/ndk/android-ndk-${NDK_VER}" >> "$GITHUB_ENV"
+          fi
 
       - name: Checkout Omniphony & harletty-bridge
         run: |
