@@ -125,10 +125,6 @@ def build_opus_for_target(opus_src: Path, work: Path, t: dict) -> Path:
 def make_framework(fw_dir: Path, name: str, bundle_id: str, dylib_path: Path, platform_name: str, min_os: str):
     if fw_dir.exists():
         shutil.rmtree(fw_dir)
-    fw_dir.mkdir(parents=True, exist_ok=True)
-    bin_path = fw_dir / name
-    shutil.copy2(dylib_path, bin_path)
-    run(["install_name_tool", "-id", f"@rpath/{name}.framework/{name}", str(bin_path)])
 
     plist = {
         "CFBundleDevelopmentRegion": "en",
@@ -139,11 +135,36 @@ def make_framework(fw_dir: Path, name: str, bundle_id: str, dylib_path: Path, pl
         "CFBundlePackageType": "FMWK",
         "CFBundleShortVersionString": "1.0.0",
         "CFBundleVersion": "1",
-        "MinimumOSVersion": min_os,
         "CFBundleSupportedPlatforms": [platform_name],
     }
-    with (fw_dir / "Info.plist").open("wb") as f:
-        plistlib.dump(plist, f)
+
+    if platform_name == "MacOSX":
+        # macOS requires a standard versioned (non-shallow) framework bundle layout.
+        plist["LSMinimumSystemVersion"] = min_os
+        ver_a = fw_dir / "Versions" / "A"
+        res_dir = ver_a / "Resources"
+        res_dir.mkdir(parents=True, exist_ok=True)
+
+        bin_path = ver_a / name
+        shutil.copy2(dylib_path, bin_path)
+        run(["install_name_tool", "-id", f"@rpath/{name}.framework/Versions/A/{name}", str(bin_path)])
+
+        with (res_dir / "Info.plist").open("wb") as f:
+            plistlib.dump(plist, f)
+
+        os.symlink("A", fw_dir / "Versions" / "Current")
+        os.symlink(f"Versions/Current/{name}", fw_dir / name)
+        os.symlink("Versions/Current/Resources", fw_dir / "Resources")
+    else:
+        plist["MinimumOSVersion"] = min_os
+        fw_dir.mkdir(parents=True, exist_ok=True)
+        bin_path = fw_dir / name
+        shutil.copy2(dylib_path, bin_path)
+        run(["install_name_tool", "-id", f"@rpath/{name}.framework/{name}", str(bin_path)])
+
+        with (fw_dir / "Info.plist").open("wb") as f:
+            plistlib.dump(plist, f)
+
     run(["codesign", "--force", "--sign", "-", str(fw_dir)])
 
 
